@@ -1,11 +1,6 @@
 # Copyright (C) 2023 THL A29 Limited, a Tencent company. All rights reserved.
 # SPDX-License-Identifier: MIT
-"""协调单次执行的同步写入、归档缓冲和最终提交，不依赖任务框架或 ORM。
-
-send 经 codec 校验/计量、实时发布，再进入缓冲与 checkpoint；finish 先 commit 再通知终态。
-可恢复实时/中间归档故障只降低历史完整性；最终事务失败必须暴露给宿主。
-实例内 RLock 串行化链路，跨实例 fencing、结果事务与执行重试仍由宿主实现。
-"""
+"""协调单次执行的同步写入、归档缓冲和最终提交，不依赖任务框架或 ORM。"""
 
 import logging
 import threading
@@ -37,9 +32,7 @@ _REPLACEMENT_REASON = "execution_replaced"
 class StreamRuntime(Generic[EventT]):
     """协调一次任务执行的进度发送、分批归档和最终结果提交。
 
-    使用方（宿主应用）先创建 execution 并组装三个端口，再反复 send，最后调用 finish。
-    Runtime 把暂未归档的事件保存在 pending 缓冲中，达到阈值后交给 ArchiveStore。
-    policy 可为固定值或无参工厂；每次 send 共用一份策略，配置变化在下次发送时生效。
+    宿主先创建 execution 并组装三个端口，再反复 send，最后调用 finish。
     实例内 RLock 覆盖端口 I/O，保证同一实例按取得锁的顺序处理；同线程回调可读取属性。
     实例仍打开时禁止写操作重入；端口不得阻塞等待另一线程调用需同一锁的方法或属性，
     包括 pending_count、closed、archive_status，否则可能死锁。跨实例/进程隔离由存储端校验。
@@ -88,7 +81,7 @@ class StreamRuntime(Generic[EventT]):
         self._publisher = publisher
         self._archive_store = archive_store
         self._archive_status = archive_status
-        # 锁覆盖端口 I/O 与缓冲更新，避免同一实例内发布返回顺序打乱归档顺序。
+        # 同时串行化端口 I/O，避免发布回执的返回顺序打乱归档顺序。
         self._lock = threading.RLock()
         self._write_in_progress = False
         self._possible_side_effect = False
@@ -302,11 +295,7 @@ class StreamRuntime(Generic[EventT]):
         self._notify_closed(summary)
 
     def _publish_terminal(self, terminal_event: EventT) -> None:
-        """最终提交后的实时终态通知，独立于业务事件的实时预算。
-
-        此时实例已关闭；通知回调再次 send 会先抛 closed_error，同样作为通知 Exception
-        降级处理。它不向外层 finish 传播，也不回滚或重复提交已经保存的结果。
-        """
+        """绕过业务事件的实时预算，尝试通知已经提交并关闭的执行。"""
 
         try:
             self._publisher.publish(terminal_event)
@@ -409,11 +398,7 @@ class StreamRuntime(Generic[EventT]):
                 self._degrade("UI stream automatic checkpoint unavailable", status=Integrity.DEGRADED)
 
     def _checkpoint(self) -> None:
-        """把当前 pending 批次交给宿主，确认整批处理后才清空缓冲。
-
-        存储端通过 Checkpoint 报告实际完整性和是否已无后续容量；调用抛错时缓冲仍保留。
-        批次的事务、执行隔离和重试去重由存储端实现，Runtime 不生成事件去重键。
-        """
+        """整批处理得到回执后才清空 pending；端口的事务和幂等约定见 ArchiveStore。"""
 
         if not self._pending:
             return
@@ -506,10 +491,7 @@ class StreamRuntime(Generic[EventT]):
             self._write_in_progress = False
 
     def _require_open(self) -> None:
-        """关闭后继续写入抛 closed_error；该检查先于写重入检测。
-
-        因此提交后的终态通知回调 send/finish/announce_replacement 先得到关闭异常。
-        """
+        """先检查关闭状态，再拒绝写重入；已关闭实例始终抛关闭异常。"""
 
         if self._closed:
             raise self._closed_error()
@@ -542,7 +524,7 @@ class StreamRuntime(Generic[EventT]):
         )
 
     def _notify_closed(self, summary: Summary) -> None:
-        """在锁外调用可选观察者；其 Exception 只记日志，不向调用方传播。"""
+        """在锁外通知观察者；观察者异常只记日志。"""
 
         if self._after_close is None:
             return

@@ -2,9 +2,8 @@
 # SPDX-License-Identifier: MIT
 """定义单次 execution 的数据契约与可替换端口，不绑定业务事件或后端。
 
-Runtime 经 codec 构造/计量事件，再交给 publisher 与 ArchiveStore。
-宿主负责身份绑定、fencing 与持久化事务；事件接收后不得再被调用方或适配器修改。
 这些 Protocol 描述调用约定，不会自动实现事务、深拷贝或跨实例并发控制。
+事件接收后不得再被调用方或适配器修改。
 """
 
 from dataclasses import dataclass, fields
@@ -161,11 +160,9 @@ AfterClose = Callable[[Summary], None]
 
 
 class EventCodec(Protocol[EventT]):
-    """把宿主业务输入转换为事件，并提供实时与归档两种编码。
+    """构造、校验并计量事件，不执行后端 I/O，也不修改已接受的事件。
 
-    Runtime 用 business/terminal/reset 构造进度、终态或切换提示，再用 encode
-    校验和计量。实现这些方法即可替换默认 JSON 模型，不必继承 Event。
-    构造与编码都不执行后端 I/O，也不修改已接受的事件；编码错误直接交给调用方处理。
+    实现这组方法即可替换默认 JSON 模型，不必继承 Event；编码错误直接交给调用方。
     """
 
     def business(self, data: Any) -> EventT:
@@ -209,29 +206,27 @@ class EventCodec(Protocol[EventT]):
 
 
 class LivePublisher(Protocol[EventT]):
-    """将事件同步写到实时通道，返回后续用于归档的事件对象。
+    """将事件同步写到实时通道，不修改传入事件。
 
-    一般原样返回；若后端生成消息 ID，可像 Redis 适配器一样返回附加回执的新事件。
-    成功返回前应完成发布，不修改传入事件；超时后是否已写入取决于后端，核心不自动重发或去重。
+    返回值供后续归档：一般原样返回，或附加后端生成的消息回执。
     """
 
     def publish(self, event: EventT) -> EventT:
-        """发布一次并返回后续用于归档的事件；成功返回不代表读者已收到。
+        """发布一次并返回后续用于归档的事件；成功返回表示发布已完成，不代表读者已收到。
 
         Raises:
             Exception: 实现定义的传输错误。宿主把可恢复类型配置到 live_errors；
-                其他异常传播，超时后写入结果可能不确定。写重入异常仍传播。
+                其他异常传播，超时后写入结果可能不确定，核心不自动重发或去重。写重入异常仍传播。
         """
 
         ...
 
 
 class ArchiveStore(Protocol[_ArchiveEventT]):
-    """宿主应用实现的进度归档与最终结果存储端口。
+    """宿主实现的进度归档与最终结果存储端口。
 
-    checkpoint 分批保存进度，commit 在任务结束时原子保存尾部、终态和最终结果。
-    宿主可保存最新值、累计快照或有界事件列表；成功返回表示整个批次已处理，丢弃须报告完整性。
-    实现方负责事务与执行身份校验，防止旧 execution 覆盖新结果，也负责不确定写入后的重试幂等。
+    宿主可保存最新值、累计快照或有界事件列表。
+    实现方负责事务、执行身份校验和不确定写入后的重试幂等。
     """
 
     def checkpoint(
